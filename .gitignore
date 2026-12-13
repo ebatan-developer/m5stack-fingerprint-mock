@@ -1,0 +1,10 @@
+# PlatformIO のビルド生成物
+.pio/
+.vscode/
+
+# 指紋テンプレート(生体情報)は絶対にコミットしない
+dumpwork/
+*.b64
+*.tpl
+*.bin.dump
+platformio.log
