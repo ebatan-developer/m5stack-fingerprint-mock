@@ -18,11 +18,12 @@ enum Mood { IDLE, WAIT, HAPPY, SAD };
 
 // ---- ボタン (画面下) ----
 struct Btn { int x, y, w, h; const char* label; };
-Btn btns[4] = {
-  {6, 180, 74, 50, "Add"},
-  {84, 180, 74, 50, "Scan"},
-  {162, 180, 74, 50, "Dump"},
-  {240, 180, 74, 50, "Clear"},
+Btn btns[5] = {
+  {4,   180, 58, 50, "Add"},
+  {66,  180, 58, 50, "Scan"},
+  {128, 180, 58, 50, "Dump"},
+  {190, 180, 58, 50, "Rest"},
+  {252, 180, 58, 50, "Clear"},
 };
 
 String msgMain = "Hello";
@@ -42,7 +43,7 @@ void render() {
   canvas.drawString(msgSub, 10, 70);
   canvas.drawString(String("Saved: ") + enrolledCount, 10, 120);
 
-  canvas.setFont(&fonts::FreeSans12pt7b);
+  canvas.setFont(&fonts::FreeSans9pt7b);
   canvas.setTextDatum(middle_center);
   for (auto& bt : btns) {
     canvas.drawRoundRect(bt.x, bt.y, bt.w, bt.h, 8, WHITE);
@@ -89,7 +90,7 @@ void rawFire(uint8_t cmd, const uint8_t* par = nullptr, int np = 0) {
 void wake() {
   rawFire(0xD4);  // PS_ActivateFingerprintModule(送るだけ)
   delay(500);
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 3; i++) {
     uint16_t n = 0;
     fingerprint_status_t st = fp.PS_ValidTemplateNum(n);
     Serial.printf("[wake] try %d -> 0x%02X\n", i, st);
@@ -211,6 +212,63 @@ void doDump() {
   show(found ? HAPPY : SAD, found ? "Dumped" : "Nothing", String(found) + " template(s), see log");
 }
 
+// ---- 書き戻しテスト: 取り出し → 削除 → 書き戻し → 一致確認 ----
+// 成功したら、画面の Scan で同じ指が通るかを確認する
+static uint8_t bakBuf[4096];
+uint32_t restoreAskedAt = 0;
+
+void doRestoreTest() {
+  if (millis() - restoreAskedAt > 3000) {  // 1回目は確認だけ(途中で失敗すると指紋が消えるため)
+    restoreAskedAt = millis();
+    show(SAD, "Delete+restore?", "Tap Rest again");
+    return;
+  }
+  restoreAskedAt = 0;
+  show(WAIT, "Restore test", "Backing up...");
+  wake();
+
+  // 1) 最初に見つかったIDを控える
+  int id = -1;
+  uint32_t size = 0;
+  for (uint16_t i = 0; i < 20 && id < 0; i++) {
+    if (fp.PS_LoadChar(1, i) != FINGERPRINT_OK) continue;
+    memset(bakBuf, 0, sizeof bakBuf);
+    if (fp.PS_UploadTemplateAuto(bakBuf, sizeof bakBuf, size) == FINGERPRINT_OK) id = i;
+  }
+  if (id < 0) { show(SAD, "No template", "Add a finger first"); return; }
+  uint32_t h0 = fnv1a(bakBuf, size);
+  Serial.printf("[restore] 1/5 backup id=%d size=%u fnv1a=%08X\n", id, (unsigned)size, (unsigned)h0);
+
+  // 2) 削除して、本当に消えたかを確かめる
+  show(WAIT, "Restore test", "Deleting...");
+  fingerprint_status_t st = fp.PS_DeletChar(id, 1);
+  fingerprint_status_t chk = fp.PS_LoadChar(1, id);  // 消えていれば OK 以外が返る
+  Serial.printf("[restore] 2/5 delete=0x%02X, load-after-delete=0x%02X (OK以外なら削除できている)\n", st, chk);
+  if (st != FINGERPRINT_OK) { show(SAD, "Delete failed", String("0x") + String((int)st, HEX)); return; }
+
+  // 3) 控えを書き戻す(センサーのバッファへ送って → ID に保存)
+  show(WAIT, "Restore test", "Restoring...");
+  st = fp.PS_DownloadTemplateAuto(bakBuf, size);
+  Serial.printf("[restore] 3/5 download=0x%02X\n", st);
+  if (st != FINGERPRINT_OK) { show(SAD, "Download failed", String("0x") + String((int)st, HEX) + " (id " + id + " is gone)"); return; }
+  st = fp.PS_StoreChar(1, id);
+  Serial.printf("[restore] 4/5 store(id=%d)=0x%02X\n", id, st);
+  if (st != FINGERPRINT_OK) { show(SAD, "Store failed", String("0x") + String((int)st, HEX) + " (id " + id + " is gone)"); return; }
+
+  // 4) もう一度取り出して、最初のデータとバイト単位で比べる
+  uint32_t size2 = 0;
+  memset(tplBuf, 0, sizeof tplBuf);
+  fingerprint_status_t l = fp.PS_LoadChar(1, id);
+  fingerprint_status_t u = fp.PS_UploadTemplateAuto(tplBuf, sizeof tplBuf, size2);
+  bool same = (l == FINGERPRINT_OK && u == FINGERPRINT_OK && size2 == size && memcmp(tplBuf, bakBuf, size) == 0);
+  Serial.printf("[restore] 5/5 reload=0x%02X upload=0x%02X size=%u fnv1a=%08X -> %s\n", l, u, (unsigned)size2,
+                (unsigned)fnv1a(tplBuf, size2), same ? "IDENTICAL" : "DIFFERENT");
+
+  refreshCount();
+  if (same) show(HAPPY, "Restored!", String("ID ") + id + " identical. Tap Scan");
+  else show(SAD, "Mismatch", "See serial log");
+}
+
 uint32_t clearAskedAt = 0;
 void doClear() {
   if (millis() - clearAskedAt > 3000) {  // 1回目は確認だけ
@@ -257,14 +315,15 @@ void loop() {
 
   auto t = M5.Touch.getDetail();
   if (t.wasPressed()) {
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
       auto& b = btns[i];
       if (t.x >= b.x && t.x < b.x + b.w && t.y >= b.y && t.y < b.y + b.h) {
         Serial.printf("[touch] button=%s x=%d y=%d\n", b.label, t.x, t.y);
         if (i == 0) doEnroll();
         if (i == 1) doVerify();
         if (i == 2) doDump();
-        if (i == 3) doClear();
+        if (i == 3) doRestoreTest();
+        if (i == 4) doClear();
         led(FINGERPRINT_LED_BREATHING, FINGERPRINT_LED_COLOR_BLUE);
         break;
       }

@@ -7,7 +7,7 @@ M5Stack CoreS3 + Unit Fingerprint2 (FINGER2) の検証用プロジェクト集�
 |---|---|
 | `hello/` | CoreS3 に Hello World を出すだけ(開発環境の確認) |
 | `probe/` | FINGER2 に生のバイト列を送って、返ってきたバイトを表示する診断 |
-| `finger2/` | 指紋の登録(Add) / 照合(Scan) / テンプレート取り出し(Dump) / 全削除(Clear) |
+| `finger2/` | 指紋の登録(Add) / 照合(Scan) / テンプレート取り出し(Dump) / 書き戻しテスト(Rest) / 全削除(Clear) |
 
 ## 使い方
 
@@ -52,5 +52,6 @@ CoreS3 の **Port A**(Grove)に接続する。UART 115200bps、CoreS3 側は RX=
 ## 未検証
 
 - 書き戻し(`PS_DownloadTemplateAuto` → `PS_StoreChar`)で、取り出したテンプレートを復元できるか。
+  → `finger2` の **Rest** ボタンで確認できる(取り出し → 削除 → 書き戻し → バイト単位で一致確認)。成功後に **Scan** で同じ指が通るかも確かめる。実機での結果は未確認。
 - 別のセンサーに書き戻して照合できるか。
 - ID ごとにサイズが常に 4000 バイトか。
