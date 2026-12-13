@@ -171,7 +171,7 @@ void doVerify() {
 }
 
 // ---- テンプレート取り出し(データ形式の確認用) ----
-static uint8_t tplBuf[4096];
+static uint8_t tplBuf[8192];  // テンプレートは 7262 バイト。4096 だと末尾が切れて書き戻せなくなる
 
 uint32_t fnv1a(const uint8_t* d, uint32_t n) {
   uint32_t h = 2166136261u;
@@ -185,7 +185,7 @@ void doDump() {
   int found = 0;
   Serial.println("[dump] ===== BEGIN =====");
   for (uint16_t id = 0; id < 20; id++) {
-    fingerprint_status_t st = fp.PS_LoadChar(1, id);  // フラッシュ → バッファ
+    fingerprint_status_t st = fp.PS_LoadChar(2, id);  // フラッシュ → バッファ2(取り出しはバッファ2: 仕様書4.7)
     if (st != FINGERPRINT_OK) continue;               // 空きIDはスキップ
     uint32_t size = 0;
     memset(tplBuf, 0, sizeof tplBuf);
@@ -212,61 +212,77 @@ void doDump() {
   show(found ? HAPPY : SAD, found ? "Dumped" : "Nothing", String(found) + " template(s), see log");
 }
 
-// ---- 書き戻しテスト: 取り出し → 削除 → 書き戻し → 一致確認 ----
-// 成功したら、画面の Scan で同じ指が通るかを確認する
-static uint8_t bakBuf[4096];
-uint32_t restoreAskedAt = 0;
+// ---- 書き戻しテスト(非破壊) ----
+// センサー内の指紋は消さない。控えを「空きID(SPARE_ID)」へ書き戻し、そのIDだけを相手に1:1照合する。
+//   取り出し: LoadChar(2, id) → 7A(テンプレートは 7262 バイト)
+//   書き戻し: 7B(100バイトずつ) → StoreChar(1, id)
+// 注意: 7A で読んだあと・LoadChar したあとのバッファは、そのままでは保存できない(0x35)。必ず 7B で書き直す。
+static uint8_t bakBuf[8192];
+static const uint16_t SPARE_ID = 19;
+
+// PS_DownloadTemplate を 100 バイトずつ呼ぶ
+fingerprint_status_t downloadChunked(const uint8_t* data, uint32_t size, uint16_t chunk = 100) {
+  for (uint32_t off = 0; off < size; off += chunk) {
+    uint16_t n = (size - off < chunk) ? (size - off) : chunk;
+    fingerprint_status_t st = fp.PS_DownloadTemplate(off, n, data + off);
+    if (st != FINGERPRINT_OK) {
+      Serial.printf("[restore]   chunk off=%u n=%u -> 0x%02X\n", (unsigned)off, n, st);
+      return st;
+    }
+  }
+  return FINGERPRINT_OK;
+}
+
+// 指定IDのテンプレートを取り出す(LoadChar バッファ2 → 7A)
+fingerprint_status_t readTemplate(uint16_t id, uint8_t* out, uint32_t cap, uint32_t& size) {
+  fingerprint_status_t st = fp.PS_LoadChar(2, id);
+  if (st != FINGERPRINT_OK) return st;
+  return fp.PS_UploadTemplateAuto(out, cap, size);
+}
 
 void doRestoreTest() {
-  if (millis() - restoreAskedAt > 3000) {  // 1回目は確認だけ(途中で失敗すると指紋が消えるため)
-    restoreAskedAt = millis();
-    show(SAD, "Delete+restore?", "Tap Rest again");
-    return;
-  }
-  restoreAskedAt = 0;
   show(WAIT, "Restore test", "Backing up...");
   wake();
 
-  // 1) 最初に見つかったIDを控える
+  // 1) 最初に見つかったIDの控えを取る
   int id = -1;
   uint32_t size = 0;
-  for (uint16_t i = 0; i < 20 && id < 0; i++) {
-    if (fp.PS_LoadChar(1, i) != FINGERPRINT_OK) continue;
+  for (uint16_t i = 0; i < SPARE_ID && id < 0; i++) {
     memset(bakBuf, 0, sizeof bakBuf);
-    if (fp.PS_UploadTemplateAuto(bakBuf, sizeof bakBuf, size) == FINGERPRINT_OK) id = i;
+    if (readTemplate(i, bakBuf, sizeof bakBuf, size) == FINGERPRINT_OK) id = i;
   }
   if (id < 0) { show(SAD, "No template", "Add a finger first"); return; }
-  uint32_t h0 = fnv1a(bakBuf, size);
-  Serial.printf("[restore] 1/5 backup id=%d size=%u fnv1a=%08X\n", id, (unsigned)size, (unsigned)h0);
+  Serial.printf("[restore] 1 backup id=%d size=%u fnv1a=%08X (期待: 7262 バイト)\n", id, (unsigned)size, (unsigned)fnv1a(bakBuf, size));
+  fp.PS_DeletChar(SPARE_ID, 1);
 
-  // 2) 削除して、本当に消えたかを確かめる
-  show(WAIT, "Restore test", "Deleting...");
-  fingerprint_status_t st = fp.PS_DeletChar(id, 1);
-  fingerprint_status_t chk = fp.PS_LoadChar(1, id);  // 消えていれば OK 以外が返る
-  Serial.printf("[restore] 2/5 delete=0x%02X, load-after-delete=0x%02X (OK以外なら削除できている)\n", st, chk);
-  if (st != FINGERPRINT_OK) { show(SAD, "Delete failed", String("0x") + String((int)st, HEX)); return; }
+  // 2) 書き戻して、SPARE_ID に保存
+  show(WAIT, "Restore test", "Sending...");
+  fingerprint_status_t st = downloadChunked(bakBuf, size);
+  Serial.printf("[restore] 2 download -> 0x%02X\n", st);
+  if (st != FINGERPRINT_OK) { show(SAD, "Download failed", String("0x") + String((int)st, HEX)); return; }
+  st = fp.PS_StoreChar(1, SPARE_ID);
+  Serial.printf("[restore] 3 store(buffer=1, id=%u) -> 0x%02X\n", SPARE_ID, st);
+  if (st != FINGERPRINT_OK) { show(SAD, "Store failed", String("0x") + String((int)st, HEX)); return; }
 
-  // 3) 控えを書き戻す(センサーのバッファへ送って → ID に保存)
-  show(WAIT, "Restore test", "Restoring...");
-  st = fp.PS_DownloadTemplateAuto(bakBuf, size);
-  Serial.printf("[restore] 3/5 download=0x%02X\n", st);
-  if (st != FINGERPRINT_OK) { show(SAD, "Download failed", String("0x") + String((int)st, HEX) + " (id " + id + " is gone)"); return; }
-  st = fp.PS_StoreChar(1, id);
-  Serial.printf("[restore] 4/5 store(id=%d)=0x%02X\n", id, st);
-  if (st != FINGERPRINT_OK) { show(SAD, "Store failed", String("0x") + String((int)st, HEX) + " (id " + id + " is gone)"); return; }
-
-  // 4) もう一度取り出して、最初のデータとバイト単位で比べる
+  // 3) 保存した内容が元と同じか
   uint32_t size2 = 0;
   memset(tplBuf, 0, sizeof tplBuf);
-  fingerprint_status_t l = fp.PS_LoadChar(1, id);
-  fingerprint_status_t u = fp.PS_UploadTemplateAuto(tplBuf, sizeof tplBuf, size2);
-  bool same = (l == FINGERPRINT_OK && u == FINGERPRINT_OK && size2 == size && memcmp(tplBuf, bakBuf, size) == 0);
-  Serial.printf("[restore] 5/5 reload=0x%02X upload=0x%02X size=%u fnv1a=%08X -> %s\n", l, u, (unsigned)size2,
-                (unsigned)fnv1a(tplBuf, size2), same ? "IDENTICAL" : "DIFFERENT");
+  fingerprint_status_t u = readTemplate(SPARE_ID, tplBuf, sizeof tplBuf, size2);
+  bool same = (u == FINGERPRINT_OK && size2 == size && memcmp(tplBuf, bakBuf, size) == 0);
+  Serial.printf("[restore] 4 reload id=%u upload=0x%02X size=%u -> %s\n", SPARE_ID, u, (unsigned)size2, same ? "IDENTICAL" : "DIFFERENT");
 
+  // 4) SPARE_ID だけを相手に1:1照合。元と同じ指を置く
+  show(WAIT, "Touch sensor", String("Verify ID ") + SPARE_ID + " only");
+  uint16_t matched = 0;
+  st = fp.PS_AutoIdentify(1, SPARE_ID, FINGERPRINT_AUTO_VERIFY_DEFAULT, matched, onIdentify);
+  Serial.printf("[restore] 5 verify 1:1 on id=%u -> 0x%02X matched=%u\n", SPARE_ID, st, matched);
+
+  // 5) 後片付け
+  fingerprint_status_t d = fp.PS_DeletChar(SPARE_ID, 1);
+  Serial.printf("[restore] 6 cleanup delete id=%u -> 0x%02X\n", SPARE_ID, d);
   refreshCount();
-  if (same) show(HAPPY, "Restored!", String("ID ") + id + " identical. Tap Scan");
-  else show(SAD, "Mismatch", "See serial log");
+  if (same && st == FINGERPRINT_OK) show(HAPPY, "Restore works!", "Matched the copy");
+  else show(SAD, same ? "Restored, no match" : "Copy differs", String("0x") + String((int)st, HEX));
 }
 
 uint32_t clearAskedAt = 0;
